@@ -2,6 +2,33 @@
 
 All notable changes are recorded here. Versions follow Semantic Versioning.
 
+## [0.3.0] - 2026-12-26
+
+### Added
+
+- Mastodon 4.7.4 to 4.7.10 and 5.0.0 to 5.0.4 as destinations, verified with real
+  imports on 4.7.10 and 5.0.4. `--allow-newer-patch` accepts later patch releases
+  of these series.
+- `--continue-on-error` imports the remaining posts when one fails, for example
+  because of a damaged or unsupported media file.
+- `--include-local-only` and the reason `local_only_requires_option`.
+- `warnings` in the preflight report.
+
+### Fixed
+
+- **Local-only posts were imported as public posts.** They are now reported as
+  unsupported unless explicitly included.
+- **Imported posts could be deleted immediately** when the destination account has
+  automated post deletion enabled. `--apply` now refuses to run in that case.
+- Exports of accounts with more than about 300 posts failed with HTTP 429 on
+  servers using GoToSocial's default rate limit, and resuming hit it again. The
+  exporter now waits for the limit to reset.
+- Truncated downloads and API responses are retried instead of ending the export.
+- Mentions in Markdown posts lost their domain and looked like local accounts of
+  the destination. Posts imported by earlier versions are still recognized.
+- An import error now names the affected post.
+- Archives are read as UTF-8 regardless of the system locale.
+
 ## [0.2.0] - 2026-10-28
 
 First public release as **gotosocial-to-mastodon**.
@@ -53,4 +80,5 @@ media posts during preflight; retain normal validation on import.
 Initial private development package with configurable export, verified archive
 and Mastodon Rails importer.
 
+[0.3.0]: https://github.com/hr4fn46ud/gotosocial-to-mastodon/releases/tag/v0.3.0
 [0.2.0]: https://github.com/hr4fn46ud/gotosocial-to-mastodon/releases/tag/v0.2.0

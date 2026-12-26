@@ -4,6 +4,7 @@ import argparse
 import datetime as dt
 import getpass
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,9 @@ import urllib.parse
 import urllib.request
 
 FORMAT = "gts-mastodon-migrator/1"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
+# GoToSocial allows 300 requests per five minutes by default. Leave room for clock skew.
+MAX_WAIT = 600
 
 
 class MigrationError(Exception):
@@ -53,6 +56,29 @@ def origin(url):
     return (p.scheme, p.hostname, p.port or (443 if p.scheme == "https" else 80))
 
 
+def retry_delay(headers, attempt):
+    """Seconds to wait after a retryable HTTP error."""
+    from email.utils import parsedate_to_datetime
+    value = headers.get("Retry-After") or ""
+    if value.isdigit():
+        return int(value)
+    now = dt.datetime.now(dt.timezone.utc)
+    try:
+        return max(0, (parsedate_to_datetime(value) - now).total_seconds())
+    except (ValueError, TypeError, IndexError):
+        pass
+    # GoToSocial's rate limiter sends no Retry-After, only the end of its window.
+    try:
+        reset = dt.datetime.fromisoformat((headers.get("X-RateLimit-Reset") or "").replace("Z", "+00:00"))
+        try:
+            now = parsedate_to_datetime(headers.get("Date") or "")
+        except (ValueError, TypeError, IndexError):
+            pass
+        return max(0, (reset - now).total_seconds()) + 1
+    except (ValueError, TypeError):
+        return 2 ** attempt
+
+
 class Redirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urllib.parse.urlsplit(newurl).scheme != "https":
@@ -83,7 +109,10 @@ class Client:
                         raw = response.read(64 * 1024 * 1024 + 1)
                         if len(raw) > 64 * 1024 * 1024:
                             raise MigrationError("API response exceeds the size limit")
-                        return json.loads(raw)
+                        try:
+                            return json.loads(raw)
+                        except ValueError:
+                            raise http.client.HTTPException("Truncated or invalid JSON") from None
                     tmp = dest.with_name(dest.name + ".part")
                     with tmp.open("wb") as f:
                         size = 0
@@ -99,27 +128,21 @@ class Client:
                         os.fsync(f.fileno())
                     expected = response.headers.get("Content-Length")
                     if expected is not None and size != int(expected):
-                        raise MigrationError("Incomplete media download")
+                        raise http.client.HTTPException("Incomplete media download")
                     tmp.replace(dest)
                     return None
             except urllib.error.HTTPError as e:
                 if e.code not in (429, 500, 502, 503, 504) or attempt == self.retries:
                     raise MigrationError("HTTP %s while fetching data; check permissions and server status" % e.code) from None
-                delay = e.headers.get("Retry-After", "")
-                if delay.isdigit():
-                    delay = int(delay)
-                else:
-                    from email.utils import parsedate_to_datetime
-                    try:
-                        delay = max(0, (parsedate_to_datetime(delay) - dt.datetime.now(dt.timezone.utc)).total_seconds())
-                    except (ValueError, TypeError):
-                        delay = 2 ** attempt
-                if delay > 300:
-                    raise MigrationError("Server requested a longer wait; resume the export later")
+                delay = retry_delay(e.headers, attempt)
+                if delay > MAX_WAIT:
+                    raise MigrationError("Server requested a longer wait; resume the export later") from None
+                if delay > 30:
+                    print("Rate limited by the server; continuing in %d seconds" % delay, flush=True)
                 time.sleep(delay)
-            except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as e:
+            except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException):
                 if attempt == self.retries:
-                    raise MigrationError("Network request failed; the export can be resumed") from None
+                    raise MigrationError("Network request failed or returned incomplete data; the export can be resumed") from None
                 time.sleep(2 ** attempt)
 
     def api(self, path, params=None):
@@ -149,7 +172,7 @@ def export_locked(args, client, root):
     identity = {"server": args.source, "account_id": aid, "account_url": account["url"]}
     identity_file = root / "identity.json"
     if identity_file.exists():
-        if json.loads(identity_file.read_text()) != identity:
+        if json.loads(identity_file.read_text(encoding="utf-8")) != identity:
             raise MigrationError("Archive belongs to a different source; use a new directory")
     elif any(p.name != ".export.lock" for p in root.iterdir()):
         raise MigrationError("Output directory contains unrelated files")
@@ -198,7 +221,7 @@ def export_locked(args, client, root):
             relative = "posts/" + sid + ".json"
             old = {}
             if (root / relative).exists():
-                old = json.loads((root / relative).read_text())
+                old = json.loads((root / relative).read_text(encoding="utf-8"))
             old_media = {m["id"]: m for m in old.get("media", [])}
             media = []
             for attachment in status.get("media_attachments", []):
@@ -225,7 +248,7 @@ def export_locked(args, client, root):
         print("Exported: %d posts" % len(records), flush=True)
     files = ["identity.json", "account.json"] + records
     for record in records:
-        files.extend(m["path"] for m in json.loads((root / record).read_text())["media"])
+        files.extend(m["path"] for m in json.loads((root / record).read_text(encoding="utf-8"))["media"])
     manifest = {"format": FORMAT, "exporter_version": VERSION, "complete": True, "source": identity,
                 "exported_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "posts": records, "excluded_boosts": boosts,

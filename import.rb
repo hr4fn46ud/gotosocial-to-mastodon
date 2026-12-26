@@ -10,10 +10,29 @@ require 'securerandom'
 require 'uri'
 
 module GtsMigrator
-  VERSION = '0.2.0'
+  VERSION = '0.3.0'
   FORMAT = 'gts-mastodon-migrator/1'
   TABLE = 'gts_migrator_imports'
+  # Inspected upstream internals per release series; a new series needs a review.
+  # Newer patch releases of a listed series are accepted only on explicit request.
+  SUPPORTED_VERSIONS = { '4.7' => 3..10, '5.0' => 0..4 }.freeze
   class Error < StandardError; end
+
+  def self.supported_versions_text
+    SUPPORTED_VERSIONS.map { |series, patches| "#{series}.#{patches.first}-#{series}.#{patches.last}" }.join(', ')
+  end
+
+  def self.check_version!(version, allow_newer_patch: false)
+    match = version.match(/\A(\d+\.\d+)\.(\d+)\z/)
+    patches = match && SUPPORTED_VERSIONS[match[1]]
+    return if patches&.cover?(match[2].to_i)
+    if patches && match[2].to_i > patches.last
+      return if allow_newer_patch
+      raise Error, "Mastodon #{version} is newer than the reviewed releases (#{supported_versions_text}). " \
+                   'Test a disposable copy with --allow-newer-patch first.'
+    end
+    raise Error, "Unsupported Mastodon version: #{version}; supported: #{supported_versions_text}"
+  end
 
   def self.historical_id(timestamp, entropy = SecureRandom.random_number(65_536))
     ((timestamp.to_r * 1000).floor << 16) | entropy
@@ -164,7 +183,8 @@ module GtsMigrator
 
   # Archive validation remains available with the system Ruby, without a Mastodon installation.
   def self.options(argv)
-    opts = { apply: false, skip: false, followers: false, exclude_replies: false, split_long_posts: false }
+    opts = { apply: false, skip: false, followers: false, local_only: false, allow_newer_patch: false,
+             continue_on_error: false, exclude_replies: false, split_long_posts: false }
     parser = OptionParser.new do |o|
       o.banner = 'import.rb --archive DIR --target-user NAME [--apply]'
       o.on('--version', 'Print the tool version') { puts "gotosocial-to-mastodon #{VERSION}"; exit }
@@ -176,6 +196,9 @@ module GtsMigrator
       o.on('--exclude-replies', 'Exclude all archived replies, including self-replies') { opts[:exclude_replies] = true }
       o.on('--split-long-posts', 'Split long posts into complete, linked threads') { opts[:split_long_posts] = true }
       o.on('--include-followers-only', 'Include followers-only posts for the TARGET account followers') { opts[:followers] = true }
+      o.on('--include-local-only', 'Include posts the source never federated; they become ordinary posts') { opts[:local_only] = true }
+      o.on('--continue-on-error', 'With --apply, report posts that fail to import and carry on') { opts[:continue_on_error] = true }
+      o.on('--allow-newer-patch', 'Accept a newer, unreviewed patch release of a supported series') { opts[:allow_newer_patch] = true }
       o.on('--report FILE', 'Save the preflight report as JSON') { |v| opts[:report] = v }
       o.on('-h', '--help') { puts o; exit }
     end
@@ -191,8 +214,7 @@ module GtsMigrator
       @archive, @opts = archive, opts
       @connection = ApplicationRecord.connection
       @version = Mastodon::Version.to_s
-      # Inspected upstream internals; extending this range needs a compatibility review.
-      raise Error, "Unsupported Mastodon version: #{@version}; supported: 4.7.3" unless @version == '4.7.3'
+      GtsMigrator.check_version!(@version, allow_newer_patch: opts[:allow_newer_patch])
       raise Error, 'Target must be a local username without @ or a domain' unless opts[:target].match?(/\A[A-Za-z0-9_]+\z/)
       @account = Account.local.find_by!(username: opts[:target])
       raise Error, 'Target account is not active' unless @account.user && !@account.suspended? && @account.moved_to_account_id.nil?
@@ -206,7 +228,19 @@ module GtsMigrator
       @plans = {}
     end
 
-    def text_for(record)
+    # Mention markup only shows the username. Without its domain, a remote account
+    # would read like a local account of the destination server.
+    def mention_label(node, record)
+      return unless node['class'].to_s.split.include?('mention') && !node['class'].to_s.split.include?('hashtag')
+      mention = (record['status']['mentions'] || []).find { |m| m['url'] == node['href'] }
+      return unless mention && !mention['acct'].to_s.empty?
+      return "@#{mention['acct']}" if mention['acct'].include?('@')
+      "@#{mention['acct']}@#{URI.parse(mention['url']).host}"
+    rescue URI::InvalidURIError
+      nil
+    end
+
+    def text_for(record, full_mentions: true)
       source = record.fetch('source')
       return source.fetch('text') if source['content_type'] == 'text/plain'
       # GTS commonly stores Markdown; importing that verbatim would expose its syntax.
@@ -216,7 +250,9 @@ module GtsMigrator
       fragment.css('a').each do |node|
         href = node['href'].to_s
         label = node.text
-        value = if node['class'].to_s.match?(/mention|hashtag/) || label == href || !href.match?(%r{\Ahttps?://})
+        value = if full_mentions && (mention = mention_label(node, record))
+                  mention
+                elsif node['class'].to_s.match?(/mention|hashtag/) || label == href || !href.match?(%r{\Ahttps?://})
                   label
                 else
                   "#{label} (#{href})"
@@ -245,7 +281,6 @@ module GtsMigrator
       if record['media'].size > 1 && record['media'].any? { |m| %w(video audio gifv).include?(m['type']) }
         reasons << 'mixed_media'
       end
-      text = text_for(record)
       parent = s['in_reply_to_id']
       if parent
         if s['in_reply_to_account_id'].to_s != @archive.manifest['source']['account_id'] || !@source_ids[parent]
@@ -255,9 +290,45 @@ module GtsMigrator
           reasons << 'unsupported_reply_parent' unless parent_plan[:reasons].empty?
         end
       end
+      draft = draft_for(record, visibility)
+      # Version 0.2.0 and older dropped mention domains. Recognize such imports
+      # instead of reporting them as changed.
+      if draft[:entries].compact.any? { |entry| entry.payload_sha256 != draft[:hash] }
+        legacy = draft_for(record, visibility, full_mentions: false)
+        draft = legacy if legacy[:entries].compact.any? && legacy[:entries].compact.all? { |entry| entry.payload_sha256 == legacy[:hash] }
+      end
+      payload, parts, hash, entries = draft.values_at(:payload, :parts, :hash, :entries)
+      reasons.concat(draft[:reasons])
+      existing = entries.compact.first
+      # Never publish more widely than the source did; already imported posts stay recognized.
+      reasons << 'local_only_requires_option' if s['local_only'] && !@opts[:local_only] && !existing
+      reasons.concat(GtsMigrator.existing_import_errors(entries, hash: hash, target_account_id: @account.id,
+                                                       lookup: ->(id) { Status.unscoped.find_by(id: id) }))
+      parts.each_with_index do |part, index|
+        status = @account.statuses.new(text: part, spoiler_text: payload[:spoiler_text],
+                                       visibility: visibility || 'direct', sensitive: payload[:sensitive], language: payload[:language])
+        reasons.concat(GtsMigrator.preflight_errors(status, has_archived_media: index.zero? && !record['media'].empty?))
+      end
+      record['media'].each do |m|
+        if m['description'].to_s.length > MediaAttachment::MAX_DESCRIPTION_LENGTH
+          reasons << 'media_description_too_long'
+        end
+        limit = %w(video audio gifv).include?(m['type']) ? MediaAttachment::VIDEO_LIMIT : MediaAttachment::IMAGE_LIMIT
+        reasons << 'media_file_too_large' if m.fetch('size') >= limit
+      end
+      result = { id: sid, source_key: @archive.source_key(record), payload: payload, sha256: hash,
+                 reasons: reasons.uniq, existing: existing, entries: entries, parts: parts, record: record, parent: parent,
+                 action: existing ? 'already_imported' : 'import' }
+      @plans[sid] = result
+    end
+
+    def draft_for(record, visibility, full_mentions: true)
+      s = record.fetch('status')
+      reasons = []
+      text = text_for(record, full_mentions: full_mentions)
       payload = { text: text, spoiler_text: record['source']['spoiler_text'] || s['spoiler_text'] || '',
                   created_at: s.fetch('created_at'), edited_at: s['edited_at'], visibility: visibility,
-                  sensitive: s['sensitive'] == true, language: s['language'], parent: parent,
+                  sensitive: s['sensitive'] == true, language: s['language'], parent: s['in_reply_to_id'],
                   media: record['media'].map { |m| m.slice('sha256', 'type', 'description', 'focus') } }
       parts = [text]
       if @opts[:split_long_posts] && visibility
@@ -284,29 +355,19 @@ module GtsMigrator
           @mapping.find_by(target_account_id: @account.id, source_key: GtsMigrator.part_key(@archive.source_key(record), index))
         end
       end
-      existing = entries.compact.first
-      reasons.concat(GtsMigrator.existing_import_errors(entries, hash: hash, target_account_id: @account.id,
-                                                       lookup: ->(id) { Status.unscoped.find_by(id: id) }))
-      parts.each_with_index do |part, index|
-        draft = @account.statuses.new(text: part, spoiler_text: payload[:spoiler_text],
-                                      visibility: visibility || 'direct', sensitive: payload[:sensitive], language: payload[:language])
-        reasons.concat(GtsMigrator.preflight_errors(draft, has_archived_media: index.zero? && !record['media'].empty?))
-      end
-      record['media'].each do |m|
-        if m['description'].to_s.length > MediaAttachment::MAX_DESCRIPTION_LENGTH
-          reasons << 'media_description_too_long'
-        end
-        limit = %w(video audio gifv).include?(m['type']) ? MediaAttachment::VIDEO_LIMIT : MediaAttachment::IMAGE_LIMIT
-        reasons << 'media_file_too_large' if m.fetch('size') >= limit
-      end
-      result = { id: sid, source_key: @archive.source_key(record), payload: payload, sha256: hash,
-                 reasons: reasons.uniq, existing: existing, entries: entries, parts: parts, record: record, parent: parent,
-                 action: existing ? 'already_imported' : 'import' }
-      @plans[sid] = result
+      { payload: payload, parts: parts, hash: hash, entries: entries, reasons: reasons }
+    end
+
+    # Automated deletion goes by the historical date, so it would soon remove
+    # imported posts again and federate those deletions.
+    def warnings
+      return [] unless @account.statuses_cleanup_policy&.enabled?
+      ['automated_post_deletion_enabled']
     end
 
     def report(plans, ignored: [])
       { tool_version: VERSION, mastodon_version: @version, target_user: @account.username, apply: @opts[:apply],
+        warnings: warnings,
         exclude_replies: @opts[:exclude_replies], ignored_replies: ignored.length,
         split_long_posts: @opts[:split_long_posts],
         split_threads: plans.count { |p| p[:reasons].empty? && (p[:parts] || []).length > 1 },
@@ -353,8 +414,15 @@ module GtsMigrator
       if output[:unsupported] > 0 && !@opts[:skip]
         raise Error, 'Unsupported posts found; review the report. Use --skip-unsupported to explicitly omit them.'
       end
+      if output[:warnings].include?('automated_post_deletion_enabled')
+        message = 'The target account has automated post deletion enabled, which would delete imported posts past its age limit. ' \
+                  'Disable it under Preferences > Automated post deletion first.'
+        raise Error, message if @opts[:apply]
+        warn "Warning: #{message}"
+      end
       return unless @opts[:apply]
       ensure_table!
+      failed = {}
       ordered.each do |item|
         next unless item[:reasons].empty?
         if item[:existing]
@@ -362,8 +430,27 @@ module GtsMigrator
           item[:target_ids] = item[:entries].map(&:status_id)
           next
         end
-        import_one(item)
+        if failed.key?(item[:parent])
+          failed[item[:id]] = 'its parent post failed'
+          warn "Failed: #{item[:id]}: #{failed[item[:id]]}"
+          next
+        end
+        begin
+          import_one(item)
+        rescue ActiveRecord::ConnectionNotEstablished, SystemCallError
+          raise
+        rescue StandardError => e
+          raise Error, "Post #{item[:id]} failed: #{e.class}: #{e.message}. Earlier posts stay imported; " \
+                       'use --continue-on-error to import the remaining ones.' unless @opts[:continue_on_error]
+          failed[item[:id]] = "#{e.class}: #{e.message}"
+          warn "Failed: #{item[:id]}: #{failed[item[:id]]}"
+          next
+        end
         puts "Imported: #{item[:id]} -> #{item[:target_ids].join(', ')}"
+      end
+      unless failed.empty?
+        raise Error, "#{failed.length} of #{output[:importable]} source posts were not imported: #{failed.keys.join(', ')}. " \
+                     'Rerun the same command to retry only these.'
       end
       puts "Import complete: #{output[:importable]} source posts, #{output[:statuses_to_create]} new statuses; #{output[:already_imported]} source posts were already imported."
     ensure

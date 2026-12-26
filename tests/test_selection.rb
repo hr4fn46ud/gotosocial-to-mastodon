@@ -41,7 +41,7 @@ class SelectionTest < Minitest::Test
     importer.instance_variable_set(:@archive, archive)
     importer.instance_variable_set(:@opts, { exclude_replies: true, apply: false, skip: false })
     importer.instance_variable_set(:@version, '4.7.3')
-    importer.instance_variable_set(:@account, Struct.new(:id, :username).new(1, 'test'))
+    importer.instance_variable_set(:@account, Struct.new(:id, :username, :statuses_cleanup_policy).new(1, 'test', nil))
     importer.instance_variable_set(:@plans, {})
     importer.instance_variable_set(:@source_ids, data.to_h { |r| [r['status']['id'], r] })
     importer.define_singleton_method(:plan) do |record|

@@ -17,9 +17,9 @@ local posts and URLs, rather than moving existing ActivityPub objects.
 | Component | Supported / verified |
 | --- | --- |
 | Export host | Linux or macOS, Python 3.9+, standard library only |
-| Source | [GoToSocial 0.22.3+git-5a6c8e2](https://codeberg.org/superseriousbusiness/gotosocial), using its authenticated Mastodon-compatible account/status/source API |
+| Source | [GoToSocial](https://codeberg.org/superseriousbusiness/gotosocial) 0.22.3+git-5a6c8e2 (real migration) and 0.20.3 (local test instance), using its authenticated Mastodon-compatible account/status/source API |
 | Standalone archive check | Ruby 2.6+; no Mastodon installation needed |
-| Destination | **Mastodon 4.7.3 only**, with administrator access |
+| Destination | **Mastodon 4.7.3 to 4.7.10 and 5.0.0 to 5.0.4**, with administrator access |
 | Installation | Native installation or Docker Compose |
 
 The development build was used in a real migration: 373 archived records,
@@ -30,8 +30,14 @@ also checked a rendered post with its historical date, media, links and hashtags
 The source server ran **GoToSocial 0.22.3+git-5a6c8e2**. These are operator-reported
 results, not an automated end-to-end test suite.
 
+Version 0.3.0 was additionally run against local test installations of Mastodon
+4.7.10 and 5.0.4. The models and callbacks used by the importer are identical
+in all releases of each supported range.
+
 Other Mastodon versions are rejected, because this importer depends on internal
-models and callbacks. Do not remove the version guard without reviewing those
+models and callbacks. `--allow-newer-patch` accepts a later patch release of a
+supported series, such as a fresh security update; test it on a disposable copy
+first. New series and forks always need a review. Do not remove the version guard without reviewing those
 internals and testing on a disposable instance.
 
 ## What it preserves
@@ -99,7 +105,9 @@ screenshots, bug reports or Git. `--account` is an optional safeguard: its value
 must match the local username of the authenticated account.
 
 To resume an interrupted export, run the same command with the same directory.
-Post metadata is refreshed; previously downloaded media with matching hashes and
+GoToSocial allows 300 requests per five minutes by default and every post needs
+one. Larger accounts therefore pause for a few minutes at a time; the exporter
+announces the wait and continues by itself. Post metadata is refreshed; previously downloaded media with matching hashes and
 URLs is reused. A complete manifest is written only after successful pagination
 and all media downloads. Empty accounts produce valid empty archives.
 
@@ -114,8 +122,14 @@ archive directory is the folder containing `manifest.json`, not a ZIP file.
 Both must be readable by the operating-system user running Mastodon. Neither
 `export.py` nor the source token is needed on the destination.
 
-Create the destination Mastodon account first. As the Mastodon operating-system
-user, enter the installation directory and set these values:
+Create the destination Mastodon account first. **Keep automated post deletion
+disabled for it.** Mastodon judges imported posts by their original date, so it
+would soon delete those past the configured age and federate the deletions. The
+preview warns and `--apply` refuses to run while it is enabled. Enabling it after
+the import has the same effect.
+
+As the Mastodon operating-system user, enter the installation directory and set
+these values:
 
 ```sh
 # Run from the Mastodon installation directory, as its service user.
@@ -183,6 +197,9 @@ For containers, see [Docker Compose](docs/DOCKER.md).
 | `--split-long-posts` | Preserve posts exceeding the text limit as linked threads |
 | `--skip-unsupported` | Explicitly omit every post with unsupported reasons |
 | `--include-followers-only` | Include followers-only posts for the target account's followers |
+| `--include-local-only` | Include posts marked local-only at the source; they become ordinary, federating posts |
+| `--continue-on-error` | With `--apply`, report posts that fail to import and carry on; exits with an error if any failed |
+| `--allow-newer-patch` | Accept a newer, unreviewed patch release of a supported Mastodon series |
 | `--report FILE` | Save the preflight JSON report; no post bodies or tokens |
 | `--version` | Print the tool version and exit |
 
@@ -209,6 +226,7 @@ continuations created by `--split-long-posts`.
 | `importable` | New, supported **source posts**, not generated status count |
 | `already_imported` | Sources whose saved mapping and destination statuses validate |
 | `unsupported` | Sources that would be omitted with `--skip-unsupported` |
+| `warnings` | Account settings that endanger the import, such as `automated_post_deletion_enabled` |
 | `ignored_replies` | Archived replies excluded by policy |
 | `split_threads` | Supported sources represented by multiple parts |
 | `statuses_to_create` | Actual new Mastodon statuses, including continuations |
@@ -233,13 +251,17 @@ it is not a transaction log. Apply progress is printed separately.
 - **Visibility:** direct messages are never imported. Followers-only posts need
   an explicit option and become visible to the **target account's** followers,
   which may differ from the original audience.
+- **Local-only posts:** posts that GoToSocial never federated are skipped unless
+  `--include-local-only` is given, because Mastodon has no equivalent.
 - **Unsupported content:** polls and quote posts are not imported. Boosts are
   excluded at export. Custom emoji images are not installed automatically.
 - **Formatting:** plain-text sources are used directly; other sources are
   converted from rendered HTML into text with links. Rich formatting and edit
-  history are not preserved. Mentions remain text and do not create notifications.
+  history are not preserved. Mentions remain text and do not create notifications;
+  outside plain-text sources they are written with their domain.
   Links to old posts are not rewritten. The last edit timestamp is retained.
-- **Destination limits:** attachment counts, sizes, formats, descriptions and
+- **Destination limits:** Mastodon accepts four attachments per post, GoToSocial
+  six by default. Attachment counts, sizes, formats, descriptions and
   dimensions remain subject to Mastodon's validation and media processing. The
   archive contains original bytes; Mastodon may transcode or strip metadata.
 - **Reruns:** completed sources are skipped. Changed source content, deleted

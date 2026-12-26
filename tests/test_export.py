@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import http.client
 import importlib.util
 import io
 import json
@@ -210,6 +211,52 @@ class ExportTests(unittest.TestCase):
         with mock.patch.object(m.time, 'sleep') as sleep:
             self.assertEqual(client.get('https://source.example/api/test'), {})
             sleep.assert_called_once_with(2)
+
+    def test_rate_limit_waits_for_gotosocial_reset_window(self):
+        client = m.Client('https://source.example', 'private-token')
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = b'{}'
+        client.opener = mock.Mock()
+        # GoToSocial sends no Retry-After. The server clock counts, not the local one.
+        headers = {'X-RateLimit-Reset': '2020-01-01T12:04:50.000Z', 'Date': 'Wed, 01 Jan 2020 12:00:00 GMT'}
+        client.opener.open.side_effect = [urllib.error.HTTPError('url', 429, 'rate limited', headers, None), response]
+        with mock.patch.object(m.time, 'sleep') as sleep, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(client.get('https://source.example/api/test'), {})
+            sleep.assert_called_once_with(291)
+        self.assertIn('continuing in 291 seconds', out.getvalue())
+
+    def test_retry_delay_fallbacks(self):
+        self.assertEqual(m.retry_delay({}, 3), 8)
+        self.assertEqual(m.retry_delay({'X-RateLimit-Reset': 'nonsense'}, 1), 2)
+        self.assertEqual(m.retry_delay({'Retry-After': '7', 'X-RateLimit-Reset': '2020-01-01T12:04:50.000Z'}, 0), 7)
+
+    def test_excessive_wait_is_refused(self):
+        client = m.Client('https://source.example', 'private-token')
+        client.opener = mock.Mock()
+        client.opener.open.side_effect = urllib.error.HTTPError('url', 429, 'rate limited', {'Retry-After': '3600'}, None)
+        with mock.patch.object(m.time, 'sleep') as sleep, self.assertRaises(m.MigrationError):
+            client.get('https://source.example/api/test')
+        sleep.assert_not_called()
+
+    def test_truncated_responses_are_retried(self):
+        client = m.Client('https://source.example', 'private-token')
+        def response(chunks, length=None):
+            r = mock.MagicMock()
+            r.__enter__.return_value = r
+            r.__exit__.return_value = False
+            r.read.side_effect = chunks
+            r.headers = {} if length is None else {'Content-Length': str(length)}
+            return r
+        client.opener = mock.Mock()
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(m.time, 'sleep'):
+            dest = Path(directory) / 'file'
+            client.opener.open.side_effect = [response([b'ab', b''], 4), response([http.client.IncompleteRead(b'a')]),
+                                              response([b'abcd', b''], 4)]
+            client.get('https://source.example/file', dest)
+            self.assertEqual(dest.read_bytes(), b'abcd')
+            client.opener.open.side_effect = [response([b'{"id":']), response([b'{"id": 1}'])]
+            self.assertEqual(client.get('https://source.example/api/test'), {'id': 1})
 
     def test_forbidden_is_not_retried(self):
         client = m.Client('https://source.example', 'private-token')
